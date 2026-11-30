@@ -11,6 +11,11 @@ import listTemplatesRouter from "./routes/listTemplates.js";
 import scheduledEmailsRouter from "./routes/scheduledEmails.js";
 import { createCacheWarmRouter } from "./routes/cacheWarm.js";
 import { createTabSyncRouter } from "./routes/tabSync.js";
+import licenseRouter from "./routes/license.js";
+import paymentPracticeRouter from "./routes/paymentPractice.js";
+import siteAdminRouter from "./routes/siteAdmin.js";
+import inquiriesRouter from "./routes/inquiries.js";
+import { createBlogRouter } from "./routes/blog.js";
 import { startCacheWarmScheduler } from "./lib/cacheWarmScheduler.js";
 import { startScheduledEmailScheduler } from "./lib/scheduledEmailScheduler.js";
 import { isMongoConfigured } from "./lib/mongo.js";
@@ -394,6 +399,12 @@ app.use("/api/v1/doc-merge", docMergeRouter);
 app.use("/api/v1/auth", authRouter);
 app.use("/api/v1/list-templates", listTemplatesRouter);
 app.use("/api/v1/scheduled-emails", scheduledEmailsRouter);
+app.use("/api/v1/inquiries", inquiriesRouter);
+app.use("/api/v1/blog", createBlogRouter());
+/** NEXCAD license — canonical base https://www.nexvia.co.kr/api/license */
+app.use("/api/license", licenseRouter);
+app.use("/api/v1/payment-practice", paymentPracticeRouter);
+app.use("/api/v1/site-admin", siteAdminRouter);
 
 app.get("/api/v1/bid/:operation", async (req, res) => {
   const { operation } = req.params;

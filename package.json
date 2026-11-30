@@ -28,6 +28,7 @@
     "multer": "^2.1.1",
     "nodemailer": "^8.0.10",
     "pizzip": "^3.2.0",
+    "sanitize-html": "^2.18.2",
     "xlsx": "^0.18.5"
   },
   "devDependencies": {
