@@ -15,6 +15,8 @@ import licenseRouter from "./routes/license.js";
 import inquiriesRouter from "./routes/inquiries.js";
 import { createBlogRouter } from "./routes/blog.js";
 import licenseOrdersRouter from "./routes/licenseOrders.js";
+import paymentPracticeRouter from "./routes/paymentPractice.js";
+import siteAdminRouter from "./routes/siteAdmin.js";
 import { startCacheWarmScheduler } from "./lib/cacheWarmScheduler.js";
 import { startScheduledEmailScheduler } from "./lib/scheduledEmailScheduler.js";
 import { isMongoConfigured } from "./lib/mongo.js";
@@ -404,6 +406,8 @@ app.use("/api/v1/blog", createBlogRouter());
 app.use("/api/license", licenseRouter);
 // License orders and payments
 app.use("/api/license", licenseOrdersRouter);
+app.use("/api/v1/payment-practice", paymentPracticeRouter);
+app.use("/api/v1/site-admin", siteAdminRouter);
 
 app.get("/api/v1/bid/:operation", async (req, res) => {
   const { operation } = req.params;
