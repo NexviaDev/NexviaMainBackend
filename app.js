@@ -14,6 +14,7 @@ import { createTabSyncRouter } from "./routes/tabSync.js";
 import licenseRouter from "./routes/license.js";
 import inquiriesRouter from "./routes/inquiries.js";
 import { createBlogRouter } from "./routes/blog.js";
+import licenseOrdersRouter from "./routes/licenseOrders.js";
 import { startCacheWarmScheduler } from "./lib/cacheWarmScheduler.js";
 import { startScheduledEmailScheduler } from "./lib/scheduledEmailScheduler.js";
 import { isMongoConfigured } from "./lib/mongo.js";
@@ -401,6 +402,8 @@ app.use("/api/v1/inquiries", inquiriesRouter);
 app.use("/api/v1/blog", createBlogRouter());
 /** NEXCAD license — canonical base https://www.nexvia.co.kr/api/license */
 app.use("/api/license", licenseRouter);
+// License orders and payments
+app.use("/api/license", licenseOrdersRouter);
 
 app.get("/api/v1/bid/:operation", async (req, res) => {
   const { operation } = req.params;
