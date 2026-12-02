@@ -136,4 +136,3 @@ export function createBlogRouter({ database = getDb, authenticate = resolveAuthU
   }));
   return router;
 }
-
