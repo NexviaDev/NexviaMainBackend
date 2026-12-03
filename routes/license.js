@@ -21,6 +21,8 @@ import {
 } from "../lib/licenseCrypto.js";
 import crypto from "node:crypto";
 import { expandModules, normalizeTier, tierAtLeast } from "../lib/licenseModules.js";
+import { TIER_LABEL as SALES_LABEL, entitlementExpired, resolveEntitlement } from "../lib/licenseEntitlement.js";
+import { latestPublished, publicRelease } from "../lib/nexgeomReleases.js";
 import {
   findPendingByCode,
   findReturnRequest,
@@ -178,6 +180,23 @@ router.get("/v1/health", (_req, res) => {
  * 성공 시 프론트가 ?security=nexgeom 으로 이동한다.
  * Admin API 토큰(NEXVIA_LICENSE_ADMIN_TOKEN)과 별개 — NEXVIA_LICENSE_ADMIN_PAGE_PASSWORD.
  */
+/**
+ * 최신 서비스팩 — NEXGEOM 이 실행할 때 묻는다 (2026-12-03). 공개(published)된 것 중 가장 높은 SP.
+ * GET /api/license/v1/release/latest?product_year=2027 → { ok, release: {product_year, sp, name, title, whats_new, download_url, released_at} | null }
+ */
+router.get("/v1/release/latest", licenseLimiter, async (req, res) => {
+  res.set("Cache-Control", "no-store");
+  if (!requireMongo(res)) return;
+  try {
+    const y = Number(req.query.product_year);
+    if (!Number.isInteger(y) || y < 2026 || y > 2099) return res.status(400).json({ ok: false, error: "product_year required" });
+    const r = await latestPublished(y);
+    return res.json({ ok: true, release: publicRelease(r) });
+  } catch (e) {
+    return res.status(503).json({ ok: false, error: String(e?.message || e) });
+  }
+});
+
 router.post("/v1/admin/page-gate", pageGateLimiter, (req, res) => {
   res.set("Cache-Control", "no-store");
   if (!PAGE_PASSWORD) {
@@ -398,13 +417,14 @@ router.post("/v1/activate", licenseLimiter, async (req, res) => {
     if (!parsed.floating) {
       return res.status(400).json({ ok: false, error: "floating key required" });
     }
-    if (parsed.kind === "term" && parsed.expires) {
-      if (todayLocalIso() > parsed.expires) {
-        return res.status(403).json({ ok: false, error: "license expired" });
-      }
+    // 자격은 좌석 행(관리 화면에서 고친 값)이 이긴다 — 코드는 처음 발급 값일 뿐이다 (2026-12-03).
+    const seat0 = (await findSeatByCodeAndMachine(parsed.body, machineId)) || (await findSeat(parsed.body));
+    const ent0 = resolveEntitlement(parsed, seat0);
+    if (entitlementExpired(ent0)) {
+      return res.status(403).json({ ok: false, error: "license expired", message: `License term expired (${ent0.expires}).` });
     }
 
-    const licYear = parsed.product_year;
+    const licYear = ent0.productYear;
     if (!licenseCoversApp(licYear, appYear)) {
       return res.status(403).json({
         ok: false,
@@ -445,16 +465,17 @@ router.post("/v1/activate", licenseLimiter, async (req, res) => {
     }
     await deleteRevocation(body, machineId);
 
-    const tier = entitlementTier(row);
+    const ent = resolveEntitlement(parsed, row);
+    const tier = ent.tier;
     const lease = leaseUntilIso();
     // product_year 필수 — CAD 가 없으면 2026으로 간주해 2027 앱에서 로컬 검증 실패.
     const entitlement = {
       v: 1,
       license_code: parsed.display,
       machine_id: machineId,
-      kind: parsed.kind,
-      expires: parsed.expires,
-      product_year: licYear,
+      kind: ent.kind,
+      expires: ent.expires,
+      product_year: ent.productYear,
       // 오프라인 유예 중 등급 위조를 막으려면 **서명 대상 안에** 있어야 한다.
       tier,
       modules: expandModules(tier),
@@ -466,7 +487,10 @@ router.post("/v1/activate", licenseLimiter, async (req, res) => {
     await writeAudit("activate", {
       license_code: parsed.display,
       machine_id: machineId,
-      product_year: licYear,
+      product_year: ent.productYear,
+      tier,
+      kind: ent.kind,
+      expires: ent.expires,
     });
     return res.json({
       ok: true,
@@ -527,7 +551,6 @@ router.post("/v1/status", licenseLimiter, async (req, res) => {
     }
     const parsed = parseCode(String(code));
     const body = parsed.body;
-    const licYear = parsed.product_year;
 
     const [rev, row] = await Promise.all([
       findRevocation(body, machineId),
@@ -561,15 +584,20 @@ router.post("/v1/status", licenseLimiter, async (req, res) => {
       });
     }
 
-    if (parsed.kind === "term" && parsed.expires) {
-      if (todayLocalIso() > parsed.expires) {
-        return res.json({
-          ok: true,
-          state: "expired",
-          message: "License term expired.",
-          offline_lease_days: OFFLINE_LEASE_DAYS,
-        });
-      }
+    // 좌석 행의 지금 자격으로 판정 — 관리자가 기간을 늘이거나 영구로 바꾸면 바로 반영된다 (2026-12-03).
+    const ent = resolveEntitlement(parsed, row);
+    const licYear = ent.productYear;
+    if (entitlementExpired(ent)) {
+      return res.json({
+        ok: true,
+        state: "expired",
+        message: `License term expired (${ent.expires}).`,
+        offline_lease_days: OFFLINE_LEASE_DAYS,
+        kind: ent.kind,
+        expires: ent.expires,
+        product_year: licYear,
+        tier: ent.tier,
+      });
     }
 
     if (!licenseCoversApp(licYear, appYear)) {
@@ -588,7 +616,7 @@ router.post("/v1/status", licenseLimiter, async (req, res) => {
     }
 
     const lease = leaseUntilIso();
-    const tier = entitlementTier(row);
+    const tier = ent.tier;
     const pending = await findPendingByCode(body);
     return res.json({
       ok: true,
@@ -596,10 +624,11 @@ router.post("/v1/status", licenseLimiter, async (req, res) => {
       message: "Registered",
       lease_until: lease,
       offline_lease_days: OFFLINE_LEASE_DAYS,
-      kind: parsed.kind,
-      expires: parsed.expires,
+      kind: ent.kind,
+      expires: ent.expires,
       product_year: licYear,
       tier,
+      tier_label: SALES_LABEL[tier],
       modules: expandModules(tier),
       // 구 클라이언트가 모르는 필드 — state 를 바꾸지 않아 호환이 깨지지 않는다.
       return_request: pending ? { ticket: pending.ticket, state: pending.state } : null,
@@ -651,7 +680,9 @@ router.post("/v1/upgrade", adminLimiter, async (req, res) => {
     }
 
     const now = utcNowIso();
-    await updateSeatEntitlement({ codeBody: parsed.body, tier: toTier, expires, updatedAt: now });
+    // 만료일을 비우면(영구 전환) 종류도 영구로 — 종류가 기간제로 남으면 앱이 「만료일 없는 기간제」를 거절한다.
+    const kindSet = expires === null ? "perpetual" : expires ? "term" : undefined;
+    await updateSeatEntitlement({ codeBody: parsed.body, tier: toTier, expires, kind: kindSet, updatedAt: now });
     await writeAudit("upgrade", {
       license_code: parsed.display,
       from_tier: current,

@@ -2,8 +2,18 @@ import { Router } from "express";
 import rateLimit from "express-rate-limit";
 import { randomUUID } from "node:crypto";
 import { resolveAuthUser, normalizeUserId } from "../lib/authSession.js";
-import { normalizeBody, formatDisplay, normalizeMachineId, utcNowIso } from "../lib/licenseCrypto.js";
-import { writeAudit } from "../lib/licenseStore.js";
+import {
+  normalizeBody, formatDisplay, normalizeMachineId, utcNowIso, issueFloating, parseCode,
+  DEFAULT_PRODUCT_YEAR, MIN_PRODUCT_YEAR, MAX_PRODUCT_YEAR,
+} from "../lib/licenseCrypto.js";
+import { writeAudit, writeAuditStrict, insertSeatIssued as upsertSeatIssued, listAuditForCode } from "../lib/licenseStore.js";
+import {
+  TIER_LABEL, describeChanges, normalizeTier, resolveEntitlement, validateEntitlementEdit,
+} from "../lib/licenseEntitlement.js";
+import {
+  describeReleaseChanges, findRelease, insertRelease, listReleases, updateRelease, validateRelease,
+} from "../lib/nexgeomReleases.js";
+import { findReturnRequest, setReturnState } from "../lib/licenseReturns.js";
 import { issuePracticeOrder } from "../lib/practiceLicenseIssue.js";
 
 const router = Router();
@@ -43,6 +53,12 @@ const adminLists = {
   practiceOrders: { collection: "license_practice_orders", sort: "createdAt", projection: { paymentKey: 0 } },
   licenses: { collection: "license_seats", sort: "updatedAt", projection: { _id: 0, seatId: 1, codeBody: 1, machineId: 1, kind: 1, tier: 1, expires: 1, activatedAt: 1, updatedAt: 1 } },
   revocations: { collection: "license_revocations", sort: "revokedAt" },
+  // 라이선스 변경 이력 — 발급·등록·반납·관리자 수정(이전 값 → 새 값). 지우지 않는다.
+  history: { collection: "license_audit", sort: "at", projection: { _id: 0 } },
+  // 강제 리턴 신청 — NEXGEOM 프로그램에서 보낸다(PC 고장·분실). 확인 = 옛 PC 좌석 해제.
+  returnRequests: { collection: "license_return_requests", sort: "createdAt", projection: { _id: 0 } },
+  // 서비스팩 배포 — 연도별 최신 SP · What's New · 다운로드 링크.
+  releases: { collection: "nexgeom_releases", sort: "updatedAt" },
 };
 const ADMIN_PAGE_SIZE = 20;
 const practiceLicenseStages = [
@@ -85,6 +101,7 @@ router.get("/lists/:section", async (req, res) => {
       items = await db.collection("license_seats").aggregate([
         { $project: {
           seatId: 1, codeBody: 1, machineId: 1, kind: 1, tier: 1, expires: 1, activatedAt: 1, updatedAt: 1, buyer: 1,
+          productYear: 1, note: 1, issuedAt: 1,
           sortTime: { $convert: { input: "$updatedAt", to: "date", onError: null, onNull: null } },
         } },
         { $unionWith: { coll: "license_practice_orders", pipeline: practiceLicenseStages } },
@@ -97,6 +114,14 @@ router.get("/lists/:section", async (req, res) => {
       items = await db.collection(spec.collection).find({}, options)
         .sort({ [spec.sort]: -1, _id: -1 }).skip((page - 1) * ADMIN_PAGE_SIZE).limit(ADMIN_PAGE_SIZE).toArray();
     }
+    if (section === "returnRequests") {
+      const codes = [...new Set(items.map((r) => r.codeBody).filter(Boolean))];
+      const seats = codes.length ? await db.collection("license_seats").find(
+        { codeBody: { $in: codes }, machineId: { $nin: [null, ""] } },
+        { projection: { _id: 0, codeBody: 1, machineId: 1, activatedAt: 1 } }).toArray() : [];
+      items = items.map((r) => ({ ...r, codeBody: undefined, boundSeats: seats.filter((x) => x.codeBody === r.codeBody).map((x) => ({ machineId: x.machineId, activatedAt: x.activatedAt })) }));
+    }
+    if (section === "releases") items = items.map((r) => ({ ...r, id: String(r._id), _id: undefined }));
     if (section === "revocations") items = items.map((r) => ({ code: r.codeBody ? formatDisplay(r.codeBody) : null, machineId: r.machineId, revokedAt: r.revokedAt, reason: r.reason }));
     res.json({ section, page, pageSize: ADMIN_PAGE_SIZE, total, totalPages, totals, items });
   } catch {
@@ -159,6 +184,214 @@ router.post("/practice-licenses", async (req, res) => {
     await req.adminDb.collection("license_practice_orders").insertOne({ _id: orderId, plan, period, quantity, buyer, state: "issued", test: true, practiceCodes, createdAt: new Date(), issuedBy: req.admin.userId });
     return res.json({ ok: true, orderId, codes: practiceCodes });
   } catch { return res.status(503).json({ message: "연습 라이선스를 발급하지 못했습니다." }); }
+});
+
+const BUYER_KEYS = ["name", "email", "company", "address", "phone", "industry"];
+function readBuyer(raw) {
+  if (raw == null) return { buyer: {} };
+  if (typeof raw !== "object") return { error: "고객 정보를 확인해 주세요." };
+  const buyer = {};
+  for (const key of BUYER_KEYS) {
+    if (raw[key] != null && typeof raw[key] !== "string") return { error: "고객 정보를 확인해 주세요." };
+    buyer[key] = String(raw[key] || "").trim();
+    if (buyer[key].length > (key === "address" ? 200 : 100)) return { error: "고객 정보가 너무 깁니다." };
+  }
+  if (buyer.email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(buyer.email)) return { error: "이메일을 확인해 주세요." };
+  return { buyer };
+}
+
+/** 실제 라이선스 발급 — 등급·제품 연도·종류·만료일을 정해 코드 N개. 고객은 이 코드로 NEXGEOM 에 등록한다. */
+router.post("/licenses/issue", async (req, res) => {
+  const b = req.body || {};
+  const tier = normalizeTier(b.tier);
+  const kind = String(b.kind || "").toLowerCase();
+  const productYear = Number(b.productYear ?? DEFAULT_PRODUCT_YEAR);
+  const quantity = Number(b.quantity ?? 1);
+  const expires = kind === "term" ? String(b.expires || "").trim() : null;
+  if (!tier) return res.status(400).json({ message: "등급(Lite·STD·Pro)을 골라 주세요." });
+  if (kind !== "perpetual" && kind !== "term") return res.status(400).json({ message: "종류(영구·기간제)를 골라 주세요." });
+  if (!Number.isInteger(productYear) || productYear < MIN_PRODUCT_YEAR || productYear > MAX_PRODUCT_YEAR)
+    return res.status(400).json({ message: "제품 연도를 확인해 주세요." });
+  if (!Number.isInteger(quantity) || quantity < 1 || quantity > 50) return res.status(400).json({ message: "수량은 1~50 입니다." });
+  if (kind === "term" && (!/^\d{4}-\d{2}-\d{2}$/.test(expires) || Number.isNaN(new Date(`${expires}T00:00:00Z`).getTime())))
+    return res.status(400).json({ message: "기간제는 만료일(YYYY-MM-DD)이 필요합니다." });
+  const { buyer, error } = readBuyer(b.buyer);
+  if (error) return res.status(400).json({ message: error });
+  const note = String(b.note || "").trim().slice(0, 300);
+  try {
+    const codes = [];
+    const now = utcNowIso();
+    for (let i = 0; i < quantity; i++) {
+      const code = issueFloating(kind, expires ? new Date(`${expires}T00:00:00Z`) : null, productYear);
+      const parsed = parseCode(code);
+      await upsertSeatIssued({ codeBody: parsed.body, kind, expires, tier, productYear, buyer, note, issuedBy: req.admin.userId, updatedAt: now });
+      await writeAuditStrict("issue", {
+        license_code: parsed.display, tier, product_year: productYear, kind, expires, note, by: req.admin.userId,
+        changes: [{ field: "issue", label: "발급", from: "—", to: `NEXGEOM ${productYear} ${TIER_LABEL[tier]} · ${kind === "perpetual" ? "영구" : `기간제 ~${expires}`}` }],
+      });
+      codes.push(parsed.display);
+    }
+    return res.json({ ok: true, codes });
+  } catch (e) {
+    return res.status(503).json({ message: `라이선스를 발급하지 못했습니다. ${String(e?.message || "")}`.trim() });
+  }
+});
+
+async function loadLicense(db, rawCode) {
+  const body = normalizeBody(String(rawCode || ""));
+  if (!body) return { status: 400, message: "라이선스 코드를 확인해 주세요." };
+  let parsed;
+  try { parsed = parseCode(body); } catch { return { status: 400, message: "올바른 NEXGEOM 라이선스 코드가 아닙니다." }; }
+  const row = await db.collection("license_seats").findOne({ codeBody: body });
+  if (!row) return { status: 404, message: "이 코드의 라이선스 기록이 없습니다." };
+  return { body, parsed, row, ent: resolveEntitlement(parsed, row) };
+}
+
+/** 라이선스 하나 — 지금 자격 + 이력(최신 먼저). */
+router.get("/licenses/:code", async (req, res) => {
+  try {
+    const r = await loadLicense(req.adminDb, req.params.code);
+    if (r.status) return res.status(r.status).json({ message: r.message });
+    const history = await listAuditForCode(r.parsed.display);
+    return res.json({
+      code: r.parsed.display,
+      entitlement: { ...r.ent, tierLabel: TIER_LABEL[r.ent.tier] },
+      codeDefaults: { kind: r.parsed.kind, expires: r.parsed.expires, productYear: r.parsed.product_year },
+      machineId: r.row.machineId || null, activatedAt: r.row.activatedAt || null,
+      buyer: r.row.buyer || null, note: r.row.note || "",
+      history: history.map(({ _id, ...h }) => h),
+    });
+  } catch { return res.status(503).json({ message: "라이선스를 불러오지 못했습니다." }); }
+});
+
+/**
+ * 자격 수정 — 등급(Lite→STD→Pro, 내리기도 가능)·제품 연도(2027→2028)·종류(기간제↔영구)·만료일·메모.
+ * 고객은 코드를 바꾸지 않는다. NEXGEOM 이 다음 실행 때 /v1/status 로 새 자격을 받아 간다.
+ * 바뀐 항목은 이전 값 → 새 값, 사유, 관리자와 함께 license_audit 에 남는다(이력이 남지 않으면 수정도 하지 않는다).
+ */
+router.patch("/licenses/:code", async (req, res) => {
+  try {
+    const r = await loadLicense(req.adminDb, req.params.code);
+    if (r.status) return res.status(r.status).json({ message: r.message });
+    const reason = String(req.body?.reason || "").trim();
+    if (!reason) return res.status(400).json({ message: "수정 사유를 적어 주세요 (이력에 남습니다)." });
+    if (reason.length > 300) return res.status(400).json({ message: "수정 사유는 300자 이내입니다." });
+    const before = { ...r.ent, note: r.row.note || "" };
+    const v = validateEntitlementEdit(req.body || {}, r.ent);
+    if (v.error) return res.status(400).json({ message: v.error });
+    const changes = describeChanges(before, v.fields);
+    if (!changes.length) return res.status(400).json({ message: "바뀐 항목이 없습니다." });
+    const now = utcNowIso();
+    // 먼저 이력을 남긴다 — 이력 없이 자격만 바뀌는 일이 없게.
+    await writeAuditStrict("edit", {
+      license_code: r.parsed.display,
+      before: { tier: before.tier, product_year: before.productYear, kind: before.kind, expires: before.expires, note: before.note },
+      after: { tier: v.fields.tier, product_year: v.fields.productYear, kind: v.fields.kind, expires: v.fields.expires, note: v.fields.note ?? before.note },
+      changes, reason, by: req.admin.userId,
+    });
+    // 한 코드에 좌석이 여러 개일 수 있다 — 같은 코드의 모든 좌석 자격을 함께 바꾼다.
+    const result = await req.adminDb.collection("license_seats").updateMany(
+      { codeBody: r.body },
+      { $set: { ...v.fields, updatedAt: now, entitlementEditedAt: now, entitlementEditedBy: req.admin.userId } },
+    );
+    if (!result.matchedCount) return res.status(409).json({ message: "라이선스 상태가 변경되었습니다. 새로고침해 주세요." });
+    return res.json({ ok: true, code: r.parsed.display, entitlement: { ...v.next, tierLabel: TIER_LABEL[v.next.tier] }, changes });
+  } catch { return res.status(503).json({ message: "라이선스를 수정하지 못했습니다." }); }
+});
+
+/** 서비스팩 등록 — 같은 연도·SP 는 하나만. 공개하면 그 연도 NEXGEOM 이 다음 실행 때 알림을 띄운다. */
+router.post("/releases", async (req, res) => {
+  const v = validateRelease(req.body || {}, false);
+  if (v.error) return res.status(400).json({ message: v.error });
+  try {
+    const now = utcNowIso();
+    const doc = await insertRelease({ ...v.fields, createdAt: now, updatedAt: now, updatedBy: req.admin.userId });
+    await writeAuditStrict("release-create", {
+      release: `NEXGEOM ${doc.productYear} SP${doc.sp}`, by: req.admin.userId,
+      changes: describeReleaseChanges({}, v.fields),
+    });
+    return res.json({ ok: true, id: String(doc._id) });
+  } catch (e) {
+    if (String(e?.code) === "11000") return res.status(409).json({ message: "같은 연도·SP 가 이미 등록되어 있습니다 — 그 줄을 수정해 주세요." });
+    return res.status(503).json({ message: "버전을 등록하지 못했습니다." });
+  }
+});
+
+/** 서비스팩 수정 — 바뀐 칸만. 이력(license_audit, release-edit)에 이전 → 새 값이 남는다. */
+router.patch("/releases/:id", async (req, res) => {
+  try {
+    const before = await findRelease(req.params.id);
+    if (!before) return res.status(404).json({ message: "버전을 찾을 수 없습니다." });
+    const v = validateRelease(req.body || {}, true);
+    if (v.error) return res.status(400).json({ message: v.error });
+    const merged = { ...before, ...v.fields };
+    if (merged.published && !merged.downloadUrl) return res.status(400).json({ message: "공개하려면 다운로드 링크가 필요합니다." });
+    const changes = describeReleaseChanges(before, v.fields);
+    if (!changes.length) return res.status(400).json({ message: "바뀐 항목이 없습니다." });
+    await writeAuditStrict("release-edit", {
+      release: `NEXGEOM ${merged.productYear} SP${merged.sp}`, by: req.admin.userId, changes,
+      reason: String(req.body?.reason || "").trim().slice(0, 300),
+    });
+    await updateRelease(req.params.id, { ...v.fields, updatedAt: utcNowIso(), updatedBy: req.admin.userId });
+    return res.json({ ok: true, changes });
+  } catch (e) {
+    if (String(e?.code) === "11000") return res.status(409).json({ message: "같은 연도·SP 가 이미 있습니다." });
+    return res.status(503).json({ message: "버전을 수정하지 못했습니다." });
+  }
+});
+
+/**
+ * 강제 리턴 확인 — 신청한 코드에 묶인 **옛 PC** 좌석을 풀고 그 PC 에 회수 표시를 남긴다.
+ * 신청은 보통 새 PC 에서 오므로 신청 PC 가 아니라 다른 PC 를 푼다. 등록 PC 가 여럿이면 machineId 로 고른다.
+ * 그 뒤 고객은 새 PC 에서 같은 코드로 다시 인증할 수 있다.
+ */
+router.post("/return-requests/:ticket/approve", async (req, res) => {
+  try {
+    const ticket = String(req.params.ticket || "").trim();
+    const row = await findReturnRequest(ticket);
+    if (!row) return res.status(404).json({ message: "신청을 찾을 수 없습니다." });
+    if (row.state !== "received") return res.status(409).json({ message: `이미 처리된 신청입니다 (${row.state}).` });
+    const seatsCol = req.adminDb.collection("license_seats");
+    const bound = await seatsCol.find({ codeBody: row.codeBody, machineId: { $nin: [null, ""] } }).toArray();
+    const chosen = normalizeMachineId(req.body?.machineId || "");
+    let target = null;
+    if (chosen) target = bound.find((x) => x.machineId === chosen) || null;
+    else {
+      const others = bound.filter((x) => x.machineId !== row.machineId);
+      if (others.length === 1) target = others[0];
+      else if (bound.length === 1) target = bound[0];
+    }
+    const now = utcNowIso();
+    if (!target && bound.length > 1) return res.status(400).json({ message: "이 코드에 등록된 PC 가 여러 대입니다 — 풀 PC 를 골라 주세요.", boundSeats: bound.map((x) => ({ machineId: x.machineId, activatedAt: x.activatedAt })) });
+    if (target) {
+      await req.adminDb.collection("license_revocations").updateOne(
+        { codeBody: row.codeBody, machineId: target.machineId },
+        { $set: { revokedAt: now, reason: `return_request:${ticket}` } },
+        { upsert: true },
+      );
+      await seatsCol.updateOne({ _id: target._id }, { $set: { machineId: null, activatedAt: null, updatedAt: now } });
+    }
+    await setReturnState(ticket, "forced_return", { approvedAt: now, approvedBy: req.admin.userId, releasedMachineId: target?.machineId || null });
+    await writeAuditStrict("return-approve", {
+      ticket, license_code: row.licenseCode, machine_id: target?.machineId || null, by: req.admin.userId,
+      reason: target ? "강제 리턴 확인 — 좌석 해제" : "강제 리턴 확인 — 이미 비어 있음",
+    });
+    return res.json({ ok: true, ticket, releasedMachineId: target?.machineId || null });
+  } catch { return res.status(503).json({ message: "강제 리턴을 처리하지 못했습니다." }); }
+});
+
+router.post("/return-requests/:ticket/reject", async (req, res) => {
+  try {
+    const ticket = String(req.params.ticket || "").trim();
+    const row = await findReturnRequest(ticket);
+    if (!row) return res.status(404).json({ message: "신청을 찾을 수 없습니다." });
+    if (row.state !== "received") return res.status(409).json({ message: `이미 처리된 신청입니다 (${row.state}).` });
+    const reason = String(req.body?.reason || "").trim().slice(0, 300);
+    if (!reason) return res.status(400).json({ message: "반려 사유를 적어 주세요." });
+    await setReturnState(ticket, "rejected", { rejectedAt: utcNowIso(), rejectedBy: req.admin.userId, rejectReason: reason });
+    await writeAuditStrict("return-reject", { ticket, license_code: row.licenseCode, reason, by: req.admin.userId });
+    return res.json({ ok: true, ticket });
+  } catch { return res.status(503).json({ message: "반려하지 못했습니다." }); }
 });
 
 router.patch("/users/:userId/status", async (req, res) => {
