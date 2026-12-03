@@ -22,7 +22,8 @@ import {
 import crypto from "node:crypto";
 import { expandModules, normalizeTier, tierAtLeast } from "../lib/licenseModules.js";
 import { TIER_LABEL as SALES_LABEL, entitlementExpired, resolveEntitlement } from "../lib/licenseEntitlement.js";
-import { latestPublished, publicRelease } from "../lib/nexgeomReleases.js";
+import { latestPublished, latestPublishedByDate, publicRelease } from "../lib/nexgeomReleases.js";
+import { getDb } from "../lib/mongo.js";
 import {
   findPendingByCode,
   findReturnRequest,
@@ -194,6 +195,50 @@ router.get("/v1/release/latest", licenseLimiter, async (req, res) => {
     return res.json({ ok: true, release: publicRelease(r) });
   } catch (e) {
     return res.status(503).json({ ok: false, error: String(e?.message || e) });
+  }
+});
+
+const downloadLimiter = rateLimit({
+  windowMs: 10 * 60_000,
+  max: 20,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { ok: false, error: "rate_limited", message: "잠시 후 다시 시도해 주세요." },
+});
+
+/**
+ * 홈페이지 다운로드 신청 (2026-12-03) — /nexgeom-download 신청서.
+ * 업체명·이름·연락처·이메일·회사 주소·개인정보 동의가 모두 있어야 받는다. 신청은 nexgeom_download_requests 에 남고
+ * (관리 화면 「다운로드 신청」 탭), 응답으로 **배포일이 가장 최근인 공개 버전**의 다운로드 링크를 준다.
+ */
+router.post("/v1/download-request", downloadLimiter, async (req, res) => {
+  res.set("Cache-Control", "no-store");
+  if (!requireMongo(res)) return;
+  try {
+    const b = req.body || {};
+    const company = field(b.company, { max: 80, min: 1, label: "업체명" });
+    const name = field(b.name, { max: 40, min: 1, label: "이름" });
+    const phone = field(b.phone, { max: 24, min: 6, label: "연락처" });
+    const email = field(b.email, { max: 254, min: 5, label: "이메일" });
+    const address = field(b.address, { max: 200, min: 2, label: "회사 주소" });
+    const department = field(b.department ?? "", { max: 60, label: "부서·직책" });
+    const purpose = field(b.purpose ?? "", { max: 300, label: "사용 목적" });
+    if (!validPhone(phone)) return res.status(400).json({ ok: false, error: "invalid_phone", message: "연락처 형식을 확인해 주세요." });
+    if (!validEmail(email)) return res.status(400).json({ ok: false, error: "invalid_email", message: "이메일 형식을 확인해 주세요." });
+    if (b.consent !== true) return res.status(400).json({ ok: false, error: "consent_required", message: "개인정보 수집·이용에 동의해 주세요." });
+    const rel = await latestPublishedByDate();
+    if (!rel) return res.status(503).json({ ok: false, error: "no_release", message: "다운로드를 준비 중입니다. 잠시 후 다시 시도해 주세요." });
+    const db = await getDb();
+    await db.collection("nexgeom_download_requests").insertOne({
+      company, name, phone, email, address, department, purpose,
+      consent: true, consentTextVersion: String(b.consent_text_version || "web-2027-1").slice(0, 32),
+      marketing: b.marketing === true,
+      release: `NEXGEOM ${rel.productYear} SP${rel.sp}`, productYear: rel.productYear, sp: rel.sp,
+      createdAt: utcNowIso(),
+    });
+    return res.json({ ok: true, download_url: rel.downloadUrl, release: publicRelease(rel) });
+  } catch (e) {
+    return res.status(400).json({ ok: false, error: "invalid_input", message: String(e?.message || e) });
   }
 });
 

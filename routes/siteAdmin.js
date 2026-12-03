@@ -59,6 +59,8 @@ const adminLists = {
   returnRequests: { collection: "license_return_requests", sort: "createdAt", projection: { _id: 0 } },
   // 서비스팩 배포 — 연도별 최신 SP · What's New · 다운로드 링크.
   releases: { collection: "nexgeom_releases", sort: "updatedAt" },
+  // 홈페이지 다운로드 신청 — 업체명·이름·연락처·이메일·회사 주소(필수).
+  downloadRequests: { collection: "nexgeom_download_requests", sort: "createdAt", projection: { _id: 0 } },
 };
 const ADMIN_PAGE_SIZE = 20;
 const practiceLicenseStages = [
