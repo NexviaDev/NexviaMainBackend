@@ -87,6 +87,7 @@ function signToken(user) {
       name: user.name,
       company: user.company,
       email: user.email,
+      tokenVersion: user.tokenVersion || 0,
     },
     secret,
     { expiresIn: JWT_EXPIRES }
@@ -173,6 +174,7 @@ router.get("/me", async (req, res) => {
     if (!user) {
       return res.status(401).json({ error: "user_not_found", message: "계정을 찾을 수 없습니다." });
     }
+    if ((payload.tokenVersion || 0) !== (user.tokenVersion || 0)) return res.status(401).json({ error: "session_revoked", message: "로그인이 만료되었습니다. 다시 로그인해 주세요." });
     return res.json({ ok: true, user: publicUser(user), expiresIn: JWT_EXPIRES });
   } catch (e) {
     if (e?.name === "TokenExpiredError") {
@@ -472,6 +474,57 @@ router.post("/register", async (req, res) => {
     console.error("[auth register]", e?.message || e);
     return res.status(502).json({ error: "db_error", message: "회원가입 처리 중 오류가 발생했습니다." });
   }
+});
+
+function resetCodeHash(userId, code) {
+  return crypto.createHmac("sha256", process.env.AUTH_JWT_SECRET).update(`${userId}:${code}`).digest("hex");
+}
+
+router.post("/password-reset/request", sendCodeLimiter, async (req, res) => {
+  if (!isMongoConfigured()) return mongoUnavailable(res);
+  if (!isEmailConfigured()) return emailUnavailable(res);
+  if (!process.env.AUTH_JWT_SECRET) return res.status(503).json({ message: "인증 서비스가 설정되지 않았습니다." });
+  const userId = normalizeUserId(req.body?.userId);
+  if (!isValidEmailUserId(userId)) return res.status(400).json({ message: invalidUserIdMessage() });
+  const generic = "가입된 계정이라면 등록된 이메일로 인증번호를 보냈습니다. 메일함을 확인해 주세요.";
+  try {
+    const db = await getDb();
+    const user = await db.collection("users").findOne({ userId, status: "active", emailVerifiedAt: { $exists: true, $ne: null } });
+    if (user && EMAIL_RE.test(user.email || "")) {
+      const col = db.collection("password_reset_codes");
+      await col.createIndex({ expiresAt: 1 }, { expireAfterSeconds: 0 });
+      const code = generateCode(), now = new Date();
+      try {
+        await col.updateOne({ _id: userId, $or: [{ updatedAt: { $lte: new Date(now.getTime() - 60000) } }, { updatedAt: { $exists: false } }] },
+          { $set: { codeHash: resetCodeHash(userId, code), expiresAt: new Date(now.getTime() + CODE_TTL_MS), attempts: 0, updatedAt: now } }, { upsert: true });
+        await dispatchOtpEmail({ to: user.email, code, purpose: "reset" });
+      } catch (error) { if (error?.code !== 11000) console.error("[password-reset request]", error?.message); }
+    }
+    return res.json({ ok: true, message: generic, expiresInSec: CODE_TTL_MS / 1000 });
+  } catch (error) { console.error("[password-reset request]", error?.message); return res.status(503).json({ message: "요청을 처리하지 못했습니다. 잠시 후 다시 시도해 주세요." }); }
+});
+
+router.post("/password-reset/confirm", loginLimiter, async (req, res) => {
+  if (!isMongoConfigured()) return mongoUnavailable(res);
+  if (!process.env.AUTH_JWT_SECRET) return res.status(503).json({ message: "인증 서비스가 설정되지 않았습니다." });
+  const userId = normalizeUserId(req.body?.userId), code = String(req.body?.code || "").trim();
+  const password = String(req.body?.password || "");
+  const error = validatePassword(password);
+  if (!isValidEmailUserId(userId) || !/^\d{6}$/.test(code)) return res.status(400).json({ message: "이메일과 6자리 인증번호를 확인해 주세요." });
+  if (error) return res.status(400).json({ message: error });
+  if (password !== String(req.body?.passwordConfirm || "")) return res.status(400).json({ message: "비밀번호 확인이 일치하지 않습니다." });
+  try {
+    const db = await getDb(), col = db.collection("password_reset_codes");
+    const attempt = await col.updateOne({ _id: userId, expiresAt: { $gt: new Date() }, attempts: { $lt: MAX_VERIFY_ATTEMPTS } }, { $inc: { attempts: 1 } });
+    if (!attempt.matchedCount) return res.status(400).json({ message: "인증번호가 만료되었거나 시도 횟수를 초과했습니다. 다시 요청해 주세요." });
+    const passwordHash = await hashPassword(password);
+    const claimed = await col.findOneAndDelete({ _id: userId, codeHash: resetCodeHash(userId, code), expiresAt: { $gt: new Date() }, attempts: { $lte: MAX_VERIFY_ATTEMPTS } });
+    if (!claimed) return res.status(400).json({ message: "인증번호가 올바르지 않거나 만료되었습니다." });
+    const updated = await db.collection("users").updateOne({ userId, status: "active" }, { $set: { passwordHash, updatedAt: new Date() }, $inc: { tokenVersion: 1 } });
+    await db.collection("login_codes").deleteOne({ userId });
+    if (!updated.matchedCount) return res.status(400).json({ message: "계정을 확인할 수 없습니다." });
+    return res.json({ ok: true, message: "비밀번호가 변경되었습니다. 새 비밀번호로 로그인해 주세요." });
+  } catch (e) { console.error("[password-reset confirm]", e?.message); return res.status(503).json({ message: "비밀번호를 변경하지 못했습니다. 다시 시도해 주세요." }); }
 });
 
 /** POST /api/v1/auth/login { userId, password } — 비밀번호 확인 후 이메일 OTP 발송 */
