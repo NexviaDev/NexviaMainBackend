@@ -140,13 +140,16 @@ router.post("/orders/:orderId/send-certificate", async (req, res) => {
     if (!order || order.state !== "paid" || !order.licenseCodes?.length) return res.status(404).json({message:"발급된 주문을 찾을 수 없습니다."});
     if (!order.buyer?.company || !order.buyer?.address || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(order.buyer?.email || "")) return res.status(400).json({message:"주문의 회사명·주소·이메일을 확인해 주세요."});
     if (!process.env.EMAIL_USER?.trim() || !process.env.EMAIL_PASS?.trim()) return res.status(503).json({message:"메일 서버 설정이 없습니다."});
+    const retry = req.body?.retry === true;
+    if ((order.certificateSentAt || order.certificateSendingAt) && !retry) return res.status(409).json({message:"다시 보내기를 선택해 주세요."});
+    if (order.certificateSendingAt && Date.now() - Date.parse(order.certificateSendingAt) < 120000) return res.status(409).json({message:"발송이 진행 중입니다. 잠시 후 다시 시도해 주세요."});
     const message = await prepareCertificate(order);
-    const lock = await orders.updateOne({ _id: order._id, certificateSentAt: {$exists:false}, certificateSendingAt: {$exists:false} }, {$set:{certificateSendingAt:new Date().toISOString()}});
+    const lock = await orders.updateOne({ _id: order._id, certificateSentAt: order.certificateSentAt || {$exists:false}, certificateSendingAt: order.certificateSendingAt || {$exists:false} }, {$set:{certificateSendingAt:new Date().toISOString()}});
     if (!lock.matchedCount) return res.status(409).json({message:"이미 보냈거나 발송 결과를 확인해야 합니다."});
     claimed = true;
     await sendCertificate(order, message);
     const sentAt = new Date().toISOString();
-    await orders.updateOne({_id:order._id}, {$set:{certificateSentAt:sentAt,certificateSentTo:order.buyer.email,certificateSentBy:req.admin.userId},$unset:{certificateSendingAt:""}});
+    await orders.updateOne({_id:order._id}, {$set:{certificateSentAt:sentAt,certificateSentTo:order.buyer.email,certificateSentBy:req.admin.userId},$push:{certificateSendHistory:{at:sentAt,to:order.buyer.email,by:req.admin.userId}},$unset:{certificateSendingAt:""}});
     return res.json({ok:true,sentAt});
   } catch (error) {
     console.error("certificate send:", error?.message);
