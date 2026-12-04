@@ -49,7 +49,7 @@ router.get("/overview", async (req, res) => {
 
 const adminLists = {
   users: { collection: "users", sort: "createdAt", projection: { _id: 0, userId: 1, name: 1, email: 1, company: 1, status: 1, createdAt: 1 } },
-  orders: { collection: "license_orders", sort: "createdAt", projection: { _id: 0, orderId: 1, state: 1, tierLabel: 1, kind: 1, qty: 1, amount: 1, createdAt: 1 } },
+  orders: { collection: "license_orders", sort: "createdAt", projection: { _id: 0, orderId: 1, state: 1, tierLabel: 1, kind: 1, qty: 1, amount: 1, createdAt: 1, paidAt: 1, buyer: 1, licenseCodes: 1, licenseTier: 1, licenseKind: 1, licenseExpires: 1, productYear: 1, issueError: 1 } },
   practiceOrders: { collection: "license_practice_orders", sort: "createdAt", projection: { paymentKey: 0 } },
   licenses: { collection: "license_seats", sort: "updatedAt", projection: { _id: 0, seatId: 1, codeBody: 1, machineId: 1, kind: 1, tier: 1, expires: 1, activatedAt: 1, updatedAt: 1 } },
   revocations: { collection: "license_revocations", sort: "revokedAt" },
@@ -255,7 +255,11 @@ router.get("/licenses/:code", async (req, res) => {
     const r = await loadLicense(req.adminDb, req.params.code);
     if (r.status) return res.status(r.status).json({ message: r.message });
     const history = await listAuditForCode(r.parsed.display);
+    const seatCount = await req.adminDb.collection("license_seats").countDocuments({ codeBody: r.body });
+    const issuedEvent = [...history].reverse().find((h) => h.action === "issue" || h.action === "issue-by-order");
     return res.json({
+      seatCount,
+      issuedAt: r.row.issuedAt || issuedEvent?.at || r.row.updatedAt || null,
       code: r.parsed.display,
       entitlement: { ...r.ent, tierLabel: TIER_LABEL[r.ent.tier] },
       codeDefaults: { kind: r.parsed.kind, expires: r.parsed.expires, productYear: r.parsed.product_year },
