@@ -15,6 +15,7 @@ import {
 } from "../lib/nexgeomReleases.js";
 import { findReturnRequest, setReturnState } from "../lib/licenseReturns.js";
 import { issuePracticeOrder } from "../lib/practiceLicenseIssue.js";
+import { prepareCertificate, sendCertificate } from "../lib/certificateEmail.js";
 
 const router = Router();
 router.use(rateLimit({ windowMs: 60000, max: 60, standardHeaders: true, legacyHeaders: false }));
@@ -49,7 +50,7 @@ router.get("/overview", async (req, res) => {
 
 const adminLists = {
   users: { collection: "users", sort: "createdAt", projection: { _id: 0, userId: 1, name: 1, email: 1, company: 1, status: 1, createdAt: 1 } },
-  orders: { collection: "license_orders", sort: "createdAt", projection: { _id: 0, orderId: 1, state: 1, tierLabel: 1, kind: 1, qty: 1, amount: 1, createdAt: 1, paidAt: 1, buyer: 1, licenseCodes: 1, licenseTier: 1, licenseKind: 1, licenseExpires: 1, productYear: 1, issueError: 1 } },
+  orders: { collection: "license_orders", sort: "createdAt", projection: { _id: 0, orderId: 1, state: 1, tierLabel: 1, kind: 1, qty: 1, amount: 1, createdAt: 1, paidAt: 1, buyer: 1, licenseCodes: 1, licenseTier: 1, licenseKind: 1, licenseExpires: 1, productYear: 1, issueError: 1, certificateSentAt: 1, certificateSentTo: 1, certificateSendingAt: 1 } },
   practiceOrders: { collection: "license_practice_orders", sort: "createdAt", projection: { paymentKey: 0 } },
   licenses: { collection: "license_seats", sort: "updatedAt", projection: { _id: 0, seatId: 1, codeBody: 1, machineId: 1, kind: 1, tier: 1, expires: 1, activatedAt: 1, updatedAt: 1 } },
   revocations: { collection: "license_revocations", sort: "revokedAt" },
@@ -128,6 +129,28 @@ router.get("/lists/:section", async (req, res) => {
     res.json({ section, page, pageSize: ADMIN_PAGE_SIZE, total, totalPages, totals, items });
   } catch {
     res.status(503).json({ message: "관리 목록을 불러오지 못했습니다." });
+  }
+});
+
+router.post("/orders/:orderId/send-certificate", async (req, res) => {
+  const orders = req.adminDb.collection("license_orders");
+  let claimed = false;
+  try {
+    const order = await orders.findOne({ orderId: req.params.orderId });
+    if (!order || order.state !== "paid" || !order.licenseCodes?.length) return res.status(404).json({message:"발급된 주문을 찾을 수 없습니다."});
+    if (!order.buyer?.company || !order.buyer?.address || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(order.buyer?.email || "")) return res.status(400).json({message:"주문의 회사명·주소·이메일을 확인해 주세요."});
+    if (!process.env.EMAIL_USER?.trim() || !process.env.EMAIL_PASS?.trim()) return res.status(503).json({message:"메일 서버 설정이 없습니다."});
+    const message = await prepareCertificate(order);
+    const lock = await orders.updateOne({ _id: order._id, certificateSentAt: {$exists:false}, certificateSendingAt: {$exists:false} }, {$set:{certificateSendingAt:new Date().toISOString()}});
+    if (!lock.matchedCount) return res.status(409).json({message:"이미 보냈거나 발송 결과를 확인해야 합니다."});
+    claimed = true;
+    await sendCertificate(order, message);
+    const sentAt = new Date().toISOString();
+    await orders.updateOne({_id:order._id}, {$set:{certificateSentAt:sentAt,certificateSentTo:order.buyer.email,certificateSentBy:req.admin.userId},$unset:{certificateSendingAt:""}});
+    return res.json({ok:true,sentAt});
+  } catch (error) {
+    console.error("certificate send:", error?.message);
+    return res.status(503).json({message:claimed ? "발송 결과를 확인하지 못했습니다. 메일 발송함을 확인해 주세요." : "인증서를 보내지 못했습니다."});
   }
 });
 

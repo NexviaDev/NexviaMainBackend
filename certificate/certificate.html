@@ -1,0 +1,121 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>라이선스 인증서 | NEXGEOM</title>
+<style>
+@page { size: A4 landscape; margin: 0; }
+* { box-sizing: border-box; }
+html, body { margin: 0; font-family: "Malgun Gothic", "맑은 고딕", sans-serif; color: #0b1f3a; }
+body { background: #e9edf1; }
+.print-button { position: fixed; right: 20px; top: 18px; z-index: 5; padding: 10px 17px; border: 0; border-radius: 5px; background: #0b1f3a; color: white; font: 700 13px "Malgun Gothic", sans-serif; cursor: pointer; box-shadow: 0 3px 12px #0b1f3a33; }
+.sheet { width: 297mm; height: 209.5mm; margin: 20mm auto; position: relative; overflow: hidden; background: #fff; box-shadow: 0 8px 30px #0b1f3a24; }
+.frame { position: absolute; inset: 7mm; border: .45mm solid #0b1f3a; pointer-events: none; }
+.frame::after { content: ""; position: absolute; inset: 1.5mm; border: .2mm solid #b8c9d2; }
+.content { position: absolute; inset: 13mm 17mm 12mm; display: flex; flex-direction: column; }
+.brand { height: 18mm; display: flex; align-items: flex-start; justify-content: space-between; }
+.brand .company-logo { width: 48mm; height: 14mm; object-fit: contain; object-position: left top; }
+.brand .product-logo { width: 16mm; height: 16mm; object-fit: contain; }
+.heading { text-align: center; margin-top: -1mm; }
+.heading .eyebrow { color: #1387b2; font-size: 9pt; font-weight: 700; letter-spacing: .24em; }
+h1 { margin: 2mm 0 1.5mm; font-size: 27pt; letter-spacing: .12em; font-weight: 700; }
+.title-rule { width: 23mm; height: .7mm; background: #0ea0d7; margin: 0 auto; }
+.details { margin-top: 4mm; flex: var(--details-flex, 0); display: flex; flex-direction: column; border-top: .5mm solid #0b1f3a; }
+.row { display: grid; grid-template-columns: 25mm 1fr 25mm 1fr 29mm 1fr; min-height: 10mm; flex: var(--row-flex, 0 0 auto); border-bottom: .2mm solid #d8e1e7; align-items: stretch; }
+.row.full { grid-template-columns: 25mm 1fr; }
+.label { display: flex; align-items: center; padding: 1.8mm 3mm; background: #f3f7f9; color: #52687a; font-size: var(--label-size, 9pt); font-weight: 700; }
+.row:not(.full) .label { white-space: nowrap; }
+.value { display: flex; flex-direction: column; justify-content: center; min-width: 0; padding: 1.5mm 3mm; font-size: var(--value-size, 10.5pt); font-weight: 700; overflow-wrap: anywhere; }
+.renewal { margin-top: .6mm; font-size: 10pt; font-weight: 600; color: #344f64; }
+.codes-row { flex: var(--codes-flex, 1); min-height: 0; display: grid; grid-template-columns: 25mm 1fr; border-bottom: .2mm solid #d8e1e7; }
+.codes-row .label { align-items: flex-start; padding-top: 3mm; }
+.codes { display: grid; align-content: center; gap: 1.8mm 3mm; padding: 3mm; min-width: 0; }
+.code { font-family: Consolas, "Courier New", monospace; font-size: var(--code-size, 11pt); line-height: 1.3; white-space: nowrap; color: #17354d; }
+.code-number { display: inline-block; width: calc((var(--number-digits, 1) + 1) * 1ch); text-align: right; color: #8799a5; margin-right: 1.5mm; }
+.issuer { height: 28mm; flex: none; display: flex; align-items: flex-end; justify-content: flex-end; position: relative; padding: 0 24mm 2mm 0; font-size: 12pt; font-weight: 700; letter-spacing: -.02em; }
+.issuer img { position: absolute; width: 30.6mm; height: 30.6mm; right: -4mm; bottom: 0mm; transform: rotate(-8deg); opacity: .86; }
+
+.details { display: grid; grid-template-rows: repeat(4, 1fr); }
+.single .codes { justify-items: center; }
+.single .code { font-size: 20pt; }
+.cont-heading { margin: 1mm 0 4mm; text-align: center; font-size: 23pt; }
+.summary { border-block: .35mm solid #aabecb; padding: 3mm; font-size: 12pt; font-weight: 700; }
+.cont-codes { flex: 1; display: grid; align-content: stretch; grid-template-columns: repeat(5, minmax(0, 1fr)); grid-auto-rows: 1fr; gap: 0 1mm; padding: 3mm 0; }
+.cont-codes .code { font-size: 9px; align-self: center; }
+.terms-heading { text-align: center; margin: 0 0 2mm; }
+.terms-heading h1 { font-size: 21pt; margin: 1mm 0; letter-spacing: .03em; }
+.terms-heading .eyebrow { color: #1387b2; font-weight: 700; font-size: 9pt; letter-spacing: .18em; }
+.terms-intro { font-size: 10pt; line-height: 1.5; margin: 2mm 0 3mm; }
+.terms-columns { display: grid; grid-template-columns: 1fr 1fr; gap: 10mm; flex: 1; }
+.terms-column { display: flex; flex-direction: column; justify-content: space-between; }
+.term h2 { font-size: 11pt; margin: 0 0 1mm; color: #0b3453; }
+.term p { font-size: 10pt; line-height: 1.55; margin: 0; word-break: keep-all; }
+.terms-footer { text-align: right; font-size: 9pt; font-weight: 700; padding-top: 3mm; }
+@media screen and (max-width: 1150px) { .sheet { margin: 65px auto 20px; } }
+@media print { html, body { width: 297mm; height: auto; background: white; } .sheet { margin: 0; box-shadow: none; break-after: auto; page-break-after: auto; } .sheet ~ .sheet { break-before: page; page-break-before: always; } .print-button { display: none; } * { -webkit-print-color-adjust: exact; print-color-adjust: exact; } }
+#period { white-space: nowrap; font-size: .84em; letter-spacing: -.01em; }
+</style>
+</head>
+<body>
+<button class="print-button" type="button" onclick="window.print()">인쇄 / PDF 저장</button>
+<main class="sheet" aria-label="라이선스 인증서">
+  <div class="frame"></div>
+  <div class="content">
+    <header class="brand"><img class="company-logo" src="nexvia-logo.png" alt="NEXVIA"><img class="product-logo" src="nexgeom-logo.png" alt="NEXGEOM"></header>
+    <div class="heading"><div class="eyebrow">CERTIFICATE OF LICENSE</div><h1>라이선스 인증서</h1><div class="title-rule"></div></div>
+    <section class="details" aria-label="라이선스 정보">
+      <div class="row full"><div class="label">회사명</div><div class="value" id="company"></div></div>
+      <div class="row full"><div class="label">주소</div><div class="value" id="address"></div></div>
+      <div class="row"><div class="label">제품</div><div class="value" id="product"></div><div class="label">버전</div><div class="value" id="version"></div><div class="label">모듈</div><div class="value" id="module"></div></div>
+      <div class="row"><div class="label">Type</div><div class="value" id="type"></div><div class="label">기간</div><div class="value"><span id="period"></span><span class="renewal" id="renewal"></span></div><div class="label">Copy 수량</div><div class="value" id="copies"></div></div>
+    </section>
+    <section class="codes-row" aria-label="License Code"><div class="label">License Code</div><div class="codes" id="codes"></div></section>
+    <footer class="issuer">주식회사 넥스비아 (NEXVIA Co., Ltd.)<img src="nexvia-seal.png" alt="넥스비아 직인"></footer>
+  </div>
+</main>
+<script>
+const example = {company:'주식회사 예시정밀',address:'경기도 화성시 동탄첨단산업1로 27, 3층',product:'NEXGEOM',version:'2027',module:'STD',type:'연간',period:'2026-12-03 ~ 2027-12-02',renewal:'매년 12월 3일 갱신',copies:'3',codes:['0EZH-CJVA-BELO-GWSO-GHR8-AZNX','0EDX-KF7B-JF5B-UT1S-KEX1-60SA','0EE0-TK8P-I5YK-WDUZ-FO7A-2WNM']};
+const termsIntro = "본 인증서의 라이선스는 아래 조건에 따라 사용이 허락되며, 자세한 내용은 「NEXGEOM 소프트웨어 라이선스 계약(이용약관)」을 따릅니다.";
+const termsItems = [["1. 사용권의 성격", "본 라이선스는 NEXGEOM 의 소유권이 아닌 사용권이며, 저작권 등 모든 권리는 주식회사 넥스비아에 있습니다."], ["2. 양도·대여 금지", "회사의 사전 서면 동의 없이 라이선스를 제3자에게 양도·판매·증여·대여하거나 담보로 제공할 수 없습니다. (저작권법 제46조 제3항)"], ["3. 사용 범위", "라이선스 1개(Copy 1)는 1대의 PC 에서 1명이 사용합니다. 하나의 라이선스를 여러 사람이 함께 쓰거나 인증서의 수량을 넘어 설치·사용할 수 없습니다."], ["4. 라이선스 코드 관리", "라이선스 코드는 인증 수단입니다. 외부에 공개하거나 다른 회사·개인에게 알려 주지 마시고 안전하게 보관해 주십시오."], ["5. PC 변경 · 반납", "다른 PC 로 옮길 때는 기존 PC 에서 「이 PC에서 반납」 후 새 PC 에서 등록합니다. PC 고장·분실로 반납할 수 없으면 프로그램의 「강제 리턴 신청」으로 요청해 주십시오."], ["6. 인증 확인과 오프라인 사용", "프로그램은 실행할 때 인터넷으로 라이선스를 확인합니다. 인터넷 연결 없이 사용할 수 있는 기간은 마지막 확인 후 최대 30일입니다."], ["7. 기간제(연간·월간) 라이선스", "사용 기간이 끝나면 저장·내보내기가 제한되는 열람 전용으로 전환됩니다. 기간을 연장하면 같은 라이선스 코드로 다시 사용할 수 있습니다."], ["8. 모듈과 버전", "구매한 모듈(LITE · STD · PRO)에 포함된 기능만 사용할 수 있습니다. 라이선스 버전보다 높은 연도의 프로그램에는 사용할 수 없으며, 같은 연도의 서비스팩(SP) 업데이트는 그대로 사용할 수 있습니다. 상위 모듈·버전으로의 변경은 같은 코드로 반영됩니다."], ["9. 금지 행위", "프로그램의 역설계·디컴파일·변조, 기술적 보호조치의 우회, 경쟁 소프트웨어 개발 등 개발 목적의 이용은 금지되며 민·형사상 책임이 따를 수 있습니다."], ["10. 문의", "라이선스 등록·이전·연장 문의: www.nexvia.co.kr"]];
+function brand() { return '<div class="frame"></div><div class="content"><header class="brand"><img class="company-logo" src="nexvia-logo.png" alt="NEXVIA"><img class="product-logo" src="nexgeom-logo.png" alt="NEXGEOM"></header>'; }
+function codeItem(code, index, digits) { const item = document.createElement('div'), number = document.createElement('span'), value = document.createElement('span'); item.className = 'code'; number.className = 'code-number'; number.textContent = String(index + 1).padStart(digits, '0') + '.'; value.textContent = String(code); item.append(number, value); return item; }
+window.renderCertificate = function(data) {
+  data = data || {};
+  document.querySelectorAll('.generated-sheet').forEach(el => el.remove());
+  ['company','address','product','version','module','type','period','renewal','copies'].forEach(key => { document.getElementById(key).textContent = data[key] == null ? '' : String(data[key]); });
+  document.getElementById('renewal').hidden = !data.renewal;
+  const codes = Array.isArray(data.codes) ? data.codes : [];
+  const digits = Math.max(1, String(codes.length).length);
+  document.body.style.setProperty('--number-digits', digits);
+  const list = document.getElementById('codes'); list.replaceChildren();
+  const n = Math.min(codes.length, 50), content = document.querySelector('.content');
+  content.classList.toggle('single', n === 1);
+  content.classList.toggle('sparse', n <= 10);
+  content.style.setProperty('--details-flex', '1');
+  content.style.setProperty('--codes-flex', '0 0 auto');
+  content.style.setProperty('--label-size', n <= 10 ? '12pt' : '9pt');
+  content.style.setProperty('--value-size', n <= 10 ? '14pt' : '10.5pt');
+  const cols = n <= 1 ? 1 : n <= 6 ? 2 : n <= 24 ? 3 : n <= 36 ? 4 : 5;
+  list.style.gridTemplateColumns = 'repeat(' + cols + ', minmax(0, 1fr))';
+  list.style.setProperty('--code-size', n <= 1 ? '20pt' : n <= 3 ? '16pt' : n <= 6 ? '13pt' : n <= 24 ? '13px' : n <= 36 ? '9.5px' : '8px');
+  codes.slice(0,50).forEach((code,i) => list.append(codeItem(code,i,digits)));
+  for (let offset=50; offset<codes.length; offset+=100) {
+    const page=document.createElement('section'); page.className='sheet generated-sheet'; page.setAttribute('aria-label','License Code (계속)');
+    page.innerHTML=brand()+'<h1 class="cont-heading">License Code (계속)</h1><div class="summary"></div><div class="cont-codes"></div></div>';
+    page.querySelector('.summary').textContent = ['회사명: '+(data.company || ''), '버전: '+(data.version || ''), '모듈: '+(data.module || '')].join('　 |　 ');
+    codes.slice(offset,offset+100).forEach((code,i) => page.querySelector('.cont-codes').append(codeItem(code,offset+i,digits)));
+    document.body.append(page);
+  }
+  const page=document.createElement('section'); page.className='sheet generated-sheet'; page.setAttribute('aria-label','라이선스 사용 조건 및 주의사항');
+  page.innerHTML=brand()+'<div class="terms-heading"><div class="eyebrow">LICENSE TERMS &amp; NOTICES</div><h1>라이선스 사용 조건 및 주의사항</h1><div class="title-rule"></div></div><p class="terms-intro"></p><div class="terms-columns"><div class="terms-column"></div><div class="terms-column"></div></div><footer class="terms-footer">주식회사 넥스비아 (NEXVIA Co., Ltd.)</footer></div>';
+  page.querySelector('.terms-intro').textContent=termsIntro;
+  termsItems.forEach((pair,i) => { const item=document.createElement('article'), heading=document.createElement('h2'), body=document.createElement('p'); item.className='term'; heading.textContent=pair[0]; body.textContent=pair[1]; item.append(heading,body); page.querySelectorAll('.terms-column')[i<5?0:1].append(item); });
+  document.body.append(page);
+};
+let initial = window.CERT_DATA;
+if (!initial && location.hash.startsWith('#data=')) { try { initial = JSON.parse(decodeURIComponent(location.hash.slice(6))); } catch (_) {} }
+window.renderCertificate(initial || example);
+</script>
+</body>
+</html>

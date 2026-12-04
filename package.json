@@ -11,6 +11,8 @@
     "node": ">=20"
   },
   "dependencies": {
+    "@fontsource/noto-sans-kr": "^5.3.1",
+    "@sparticuz/chromium": "^138.0.2",
     "axios": "^1.7.9",
     "bcryptjs": "^3.0.3",
     "cloudinary": "^2.11.0",
@@ -29,6 +31,7 @@
     "multer": "^2.1.1",
     "nodemailer": "^8.0.10",
     "pizzip": "^3.2.0",
+    "puppeteer-core": "^24.15.0",
     "sanitize-html": "^2.18.2",
     "xlsx": "^0.18.5"
   },
