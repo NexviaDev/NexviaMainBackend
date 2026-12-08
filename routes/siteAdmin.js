@@ -1,6 +1,7 @@
 import { Router } from "express";
 import rateLimit from "express-rate-limit";
 import { randomUUID } from "node:crypto";
+import { ObjectId } from "mongodb";
 import { resolveAuthUser, normalizeUserId } from "../lib/authSession.js";
 import {
   normalizeBody, formatDisplay, normalizeMachineId, utcNowIso, issueFloating, parseCode,
@@ -231,17 +232,24 @@ router.post("/practice-licenses", async (req, res) => {
   } catch { return res.status(503).json({ message: "연습 라이선스를 발급하지 못했습니다." }); }
 });
 
-const BUYER_KEYS = ["name", "email", "company", "address", "phone", "industry"];
-function readBuyer(raw) {
+const BUYER_FIELDS = {
+  name: "담당자", email: "이메일", company: "업체명", address: "업체 주소",
+  phone: "연락처", businessNumber: "사업자등록번호", representative: "대표자", industry: "분야",
+};
+const isCertificateEmail = (email) => typeof email === "string" && email.length <= 254
+  && /^[^\s@,;<>"]+@[^\s@,;<>"]+\.[^\s@,;<>"]+$/.test(email);
+const certificateInProgress = (row) => Date.now() - Date.parse(row.certificateSendingAt) < 120_000;
+function readBuyer(raw, partial = false) {
   if (raw == null) return { buyer: {} };
-  if (typeof raw !== "object") return { error: "고객 정보를 확인해 주세요." };
+  if (typeof raw !== "object" || Array.isArray(raw)) return { error: "고객 정보를 확인해 주세요." };
   const buyer = {};
-  for (const key of BUYER_KEYS) {
+  for (const key of Object.keys(BUYER_FIELDS)) {
+    if (partial && !Object.hasOwn(raw, key)) continue;
     if (raw[key] != null && typeof raw[key] !== "string") return { error: "고객 정보를 확인해 주세요." };
     buyer[key] = String(raw[key] || "").trim();
-    if (buyer[key].length > (key === "address" ? 200 : 100)) return { error: "고객 정보가 너무 깁니다." };
+    if (buyer[key].length > ({ address: 200, email: 254 }[key] || 100)) return { error: "고객 정보가 너무 깁니다." };
   }
-  if (buyer.email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(buyer.email)) return { error: "이메일을 확인해 주세요." };
+  if (buyer.email && !isCertificateEmail(buyer.email)) return { error: "이메일을 확인해 주세요." };
   return { buyer };
 }
 
@@ -282,20 +290,130 @@ router.post("/licenses/issue", async (req, res) => {
   }
 });
 
-async function loadLicense(db, rawCode) {
+async function loadLicense(db, rawCode, recordId, options) {
   const body = normalizeBody(String(rawCode || ""));
   if (!body) return { status: 400, message: "라이선스 코드를 확인해 주세요." };
   let parsed;
   try { parsed = parseCode(body); } catch { return { status: 400, message: "올바른 NEXGEOM 라이선스 코드가 아닙니다." }; }
-  const row = await db.collection("license_seats").findOne({ codeBody: body });
+  const selector = { codeBody: body };
+  if (recordId !== undefined) {
+    if (typeof recordId !== "string" || !recordId || recordId.length > 100) {
+      return { status: 400, message: "라이선스 발급 건을 확인해 주세요." };
+    }
+    selector._id = /^[a-f0-9]{24}$/i.test(recordId) ? { $in: [new ObjectId(recordId), recordId] } : recordId;
+  }
+  const row = await db.collection("license_seats").findOne(selector, options);
   if (!row) return { status: 404, message: "이 코드의 라이선스 기록이 없습니다." };
   return { body, parsed, row, ent: resolveEntitlement(parsed, row) };
 }
 
+router.patch("/licenses/:code/customer", async (req, res) => {
+  const reason = typeof req.body?.reason === "string" ? req.body.reason.trim() : "";
+  if (!reason || reason.length > 300) {
+    return res.status(400).json({ message: "변경 사유를 1~300자로 적어 주세요." });
+  }
+  if (!req.body?.recordId || !req.body?.buyer) {
+    return res.status(400).json({ message: "발급 건과 고객 정보를 확인해 주세요." });
+  }
+  const { buyer, error } = readBuyer(req.body.buyer, true);
+  if (error) return res.status(400).json({ message: error });
+  const db = req.adminDb;
+  try {
+    const result = await db.client.withSession((session) => session.withTransaction(async () => {
+      const license = await loadLicense(db, req.params.code, req.body.recordId, { session });
+      if (license.status) return license;
+      const { row, parsed } = license;
+      if ((row.buyerRevision || null) !== (req.body.buyerRevision || null)) {
+        return { status: 409, message: "다른 곳에서 고객 정보가 변경되었습니다. 상세 창을 다시 열어 확인해 주세요." };
+      }
+      if (certificateInProgress(row)) {
+        return { status: 409, message: "인증서 발송이 진행 중입니다. 잠시 후 수정해 주세요." };
+      }
+      const changes = Object.entries(buyer).flatMap(([field, to]) => {
+        const from = row.buyer?.[field] ?? "";
+        return from === to ? [] : [{ field, label: BUYER_FIELDS[field], from: from || "—", to: to || "—" }];
+      });
+      if (!changes.length) return { status: 400, message: "바뀐 고객 정보가 없습니다." };
+      const nextBuyer = { ...row.buyer, ...buyer };
+      const buyerRevision = randomUUID();
+      const at = utcNowIso();
+      const event = {
+        action: "customer-edit", license_code: parsed.display, recordId: String(row._id),
+        changes, reason, by: req.admin.userId, at,
+      };
+      await db.collection("license_seats").updateOne({ _id: row._id }, {
+        $set: { buyer: nextBuyer, buyerRevision, updatedAt: at },
+      }, { session });
+      await db.collection("license_audit").insertOne({ ...event }, { session });
+      return { buyer: nextBuyer, buyerRevision, event };
+    }));
+    if (result.status) return res.status(result.status).json({ message: result.message });
+    return res.json({ ok: true, ...result });
+  } catch {
+    return res.status(503).json({ message: "고객 정보를 저장하지 못했습니다." });
+  }
+});
+
+export function createLicenseCertificateHandler({ prepare = prepareCertificate, deliver = sendCertificate } = {}) {
+  return async (req, res) => {
+    if (!req.body?.recordId) return res.status(400).json({ message: "라이선스 발급 건을 확인해 주세요." });
+    let claimed = false;
+    try {
+      const db = req.adminDb;
+      const license = await loadLicense(db, req.params.code, req.body.recordId);
+      if (license.status) return res.status(license.status).json({ message: license.message });
+      const { row, parsed, ent } = license;
+      const buyer = row.buyer;
+      if (!buyer?.company || !buyer?.address || !isCertificateEmail(buyer?.email)) {
+        return res.status(400).json({ message: "고객 정보에 업체명·업체 주소·이메일을 입력해 주세요." });
+      }
+      if (req.body.expectedEmail !== buyer.email) {
+        return res.status(409).json({ message: "저장된 수신 이메일이 변경되었습니다. 상세 창을 다시 열어 확인해 주세요." });
+      }
+      if (!process.env.EMAIL_USER?.trim() || !process.env.EMAIL_PASS?.trim()) {
+        return res.status(503).json({ message: "메일 서버 설정이 없습니다." });
+      }
+      if (certificateInProgress(row)) return res.status(409).json({ message: "발송이 진행 중입니다. 잠시 후 다시 시도해 주세요." });
+      if ((row.certificateSentAt || row.certificateSendingAt) && req.body.retry !== true) {
+        return res.status(409).json({ message: "다시 보내기를 선택해 주세요." });
+      }
+      const certificate = {
+        buyer, productYear: ent.productYear, licenseTier: ent.tier,
+        licenseKind: ent.kind, licenseExpires: ent.expires, licenseCodes: [parsed.display],
+      };
+      const message = await prepare(certificate);
+      const seats = db.collection("license_seats");
+      const startedAt = utcNowIso();
+      const lock = await seats.updateOne({
+        _id: row._id, updatedAt: row.updatedAt ?? null,
+        buyerRevision: row.buyerRevision ?? null,
+        certificateSentAt: row.certificateSentAt ?? null,
+        certificateSendingAt: row.certificateSendingAt ?? null,
+      }, { $set: { certificateSendingAt: startedAt } });
+      if (!lock.matchedCount) return res.status(409).json({ message: "고객 정보나 발송 상태가 변경되었습니다. 다시 확인해 주세요." });
+      claimed = true;
+      await deliver(certificate, message);
+      const sentAt = utcNowIso();
+      const result = await seats.updateOne({ _id: row._id, certificateSendingAt: startedAt }, {
+        $set: { certificateSentAt: sentAt, certificateSentTo: buyer.email, certificateSentBy: req.admin.userId },
+        $push: { certificateSendHistory: { at: sentAt, to: buyer.email, by: req.admin.userId } },
+        $unset: { certificateSendingAt: "" },
+      });
+      if (!result.matchedCount) throw new Error("certificate send record changed");
+      return res.json({ ok: true, sentAt, sentTo: buyer.email });
+    } catch (error) {
+      console.error("license certificate:", error?.name);
+      return res.status(503).json({ message: claimed ? "발송 결과를 확인하지 못했습니다. 메일 발송함을 확인해 주세요." : "인증서를 보내지 못했습니다." });
+    }
+  };
+}
+
+router.post("/licenses/:code/send-certificate", createLicenseCertificateHandler());
+
 /** 라이선스 하나 — 지금 자격 + 이력(최신 먼저). */
 router.get("/licenses/:code", async (req, res) => {
   try {
-    const r = await loadLicense(req.adminDb, req.params.code);
+    const r = await loadLicense(req.adminDb, req.params.code, req.query.recordId);
     if (r.status) return res.status(r.status).json({ message: r.message });
     const [history, seats] = await Promise.all([
       listAuditForCode(r.parsed.display),
@@ -303,7 +421,13 @@ router.get("/licenses/:code", async (req, res) => {
         { codeBody: r.body }, { projection: { _id: 0, machineId: 1, activatedAt: 1 } },
       ).toArray(),
     ]);
+    const recordId = String(r.row._id);
+    const recordHistory = history.filter((entry) => !entry.recordId || entry.recordId === recordId);
+    const issuedEvent = recordHistory.find((entry) => entry.action === "issue" || entry.action === "issue-by-order");
     return res.json({
+      recordId, buyerRevision: r.row.buyerRevision || null,
+      certificateSentAt: r.row.certificateSentAt || null, certificateSentTo: r.row.certificateSentTo || null,
+      certificateSendingAt: r.row.certificateSendingAt || null,
       seatCount: seats.length,
       boundSeats: seats.filter((seat) => seat.machineId),
       issuedAt: r.row.issuedAt || issuedEvent?.at || r.row.updatedAt || null,
@@ -312,7 +436,7 @@ router.get("/licenses/:code", async (req, res) => {
       codeDefaults: { kind: r.parsed.kind, expires: r.parsed.expires, productYear: r.parsed.product_year },
       machineId: r.row.machineId || null, activatedAt: r.row.activatedAt || null,
       buyer: r.row.buyer || null, note: r.row.note || "",
-      history: history.map(({ _id, ...h }) => h),
+      history: recordHistory.map(({ _id, ...h }) => h),
     });
   } catch { return res.status(503).json({ message: "라이선스를 불러오지 못했습니다." }); }
 });
