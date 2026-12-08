@@ -75,9 +75,8 @@ const practiceLicenseStages = [
 ];
 async function countPracticeLicenses(db) {
   const rows = await db.collection("license_practice_orders").aggregate([
-    { $match: { "practiceCodes.0": { $exists: true } } },
-    { $unwind: "$practiceCodes" },
-    { $count: "count" },
+    { $match: { practiceCodes: { $type: "array" }, "practiceCodes.0": { $exists: true } } },
+    { $group: { _id: null, count: { $sum: { $size: "$practiceCodes" } } } },
   ]).toArray();
   return rows[0]?.count || 0;
 }
@@ -90,33 +89,51 @@ router.get("/lists/:section", async (req, res) => {
     return res.status(400).json({ message: "페이지 번호가 올바르지 않습니다." });
   try {
     const db = req.adminDb;
-    const entries = Object.entries(adminLists);
-    const totals = Object.fromEntries(await Promise.all(entries.map(async ([key, spec]) =>
-      [key, await db.collection(spec.collection).countDocuments({})])));
-    totals.licenses += await countPracticeLicenses(db);
     const spec = adminLists[section];
+    const scoped = req.query.code !== undefined;
+    if (scoped && !["revocations", "returnRequests"].includes(section)) {
+      return res.status(400).json({ message: "이 목록에는 라이선스 필터를 사용할 수 없습니다." });
+    }
+    const codeBody = scoped && typeof req.query.code === "string" ? normalizeBody(req.query.code) : "";
+    if (scoped && !codeBody) return res.status(400).json({ message: "라이선스 코드를 확인해 주세요." });
+    const filter = scoped ? { codeBody } : {};
+    const entries = req.query.includeTotals === "0" ? [[section, spec]] : Object.entries(adminLists);
+    const getTotals = Promise.all(entries.map(async ([key, list]) => {
+      const query = key === section ? filter : {};
+      const options = Object.keys(query).length ? {} : { hint: "_id_" };
+      const count = db.collection(list.collection).countDocuments(query, options);
+      if (key !== "licenses") return [key, await count];
+      const [seats, practice] = await Promise.all([count, countPracticeLicenses(db)]);
+      return [key, seats + practice];
+    }));
+    const options = spec.projection ? { projection: spec.projection } : {};
+    async function findPage(page) {
+      let items;
+      if (section === "licenses") {
+        items = await db.collection("license_seats").aggregate([
+          { $project: {
+            seatId: 1, codeBody: 1, machineId: 1, kind: 1, tier: 1, expires: 1, activatedAt: 1, updatedAt: 1, buyer: 1,
+            productYear: 1, note: 1, issuedAt: 1,
+            sortTime: { $convert: { input: "$updatedAt", to: "date", onError: null, onNull: null } },
+          } },
+          { $unionWith: { coll: "license_practice_orders", pipeline: practiceLicenseStages } },
+          { $sort: { sortTime: -1, _id: -1, code: 1 } },
+          { $skip: (page - 1) * ADMIN_PAGE_SIZE },
+          { $limit: ADMIN_PAGE_SIZE },
+        ]).toArray();
+        items = items.map((s) => ({ ...s, code: s.practice ? s.code : s.codeBody ? formatDisplay(s.codeBody) : null, codeBody: undefined }));
+      } else {
+        items = await db.collection(spec.collection).find(filter, options)
+          .sort({ [spec.sort]: -1, _id: -1 }).skip((page - 1) * ADMIN_PAGE_SIZE).limit(ADMIN_PAGE_SIZE).toArray();
+      }
+      return items;
+    }
+    const [counts, firstPage] = await Promise.all([getTotals, requestedPage === 1 ? findPage(1) : null]);
+    const totals = Object.fromEntries(counts);
     const total = totals[section];
     const totalPages = Math.max(1, Math.ceil(total / ADMIN_PAGE_SIZE));
     const page = Math.min(requestedPage, totalPages);
-    const options = spec.projection ? { projection: spec.projection } : {};
-    let items;
-    if (section === "licenses") {
-      items = await db.collection("license_seats").aggregate([
-        { $project: {
-          seatId: 1, codeBody: 1, machineId: 1, kind: 1, tier: 1, expires: 1, activatedAt: 1, updatedAt: 1, buyer: 1,
-          productYear: 1, note: 1, issuedAt: 1,
-          sortTime: { $convert: { input: "$updatedAt", to: "date", onError: null, onNull: null } },
-        } },
-        { $unionWith: { coll: "license_practice_orders", pipeline: practiceLicenseStages } },
-        { $sort: { sortTime: -1, _id: -1, code: 1 } },
-        { $skip: (page - 1) * ADMIN_PAGE_SIZE },
-        { $limit: ADMIN_PAGE_SIZE },
-      ]).toArray();
-      items = items.map((s) => ({ ...s, code: s.practice ? s.code : s.codeBody ? formatDisplay(s.codeBody) : null, codeBody: undefined }));
-    } else {
-      items = await db.collection(spec.collection).find({}, options)
-        .sort({ [spec.sort]: -1, _id: -1 }).skip((page - 1) * ADMIN_PAGE_SIZE).limit(ADMIN_PAGE_SIZE).toArray();
-    }
+    let items = firstPage ?? await findPage(page);
     if (section === "returnRequests") {
       const codes = [...new Set(items.map((r) => r.codeBody).filter(Boolean))];
       const seats = codes.length ? await db.collection("license_seats").find(
@@ -280,11 +297,15 @@ router.get("/licenses/:code", async (req, res) => {
   try {
     const r = await loadLicense(req.adminDb, req.params.code);
     if (r.status) return res.status(r.status).json({ message: r.message });
-    const history = await listAuditForCode(r.parsed.display);
-    const seatCount = await req.adminDb.collection("license_seats").countDocuments({ codeBody: r.body });
-    const issuedEvent = [...history].reverse().find((h) => h.action === "issue" || h.action === "issue-by-order");
+    const [history, seats] = await Promise.all([
+      listAuditForCode(r.parsed.display),
+      req.adminDb.collection("license_seats").find(
+        { codeBody: r.body }, { projection: { _id: 0, machineId: 1, activatedAt: 1 } },
+      ).toArray(),
+    ]);
     return res.json({
-      seatCount,
+      seatCount: seats.length,
+      boundSeats: seats.filter((seat) => seat.machineId),
       issuedAt: r.row.issuedAt || issuedEvent?.at || r.row.updatedAt || null,
       code: r.parsed.display,
       entitlement: { ...r.ent, tierLabel: TIER_LABEL[r.ent.tier] },
