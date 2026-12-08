@@ -19,7 +19,7 @@ import paymentPracticeRouter from "./routes/paymentPractice.js";
 import siteAdminRouter from "./routes/siteAdmin.js";
 import { startCacheWarmScheduler } from "./lib/cacheWarmScheduler.js";
 import { startScheduledEmailScheduler } from "./lib/scheduledEmailScheduler.js";
-import { isMongoConfigured } from "./lib/mongo.js";
+import { getMongoClient, isMongoConfigured } from "./lib/mongo.js";
 import { listTabSnapshots } from "./lib/tabSyncStore.js";
 import { runTabSync } from "./lib/tabSyncRun.js";
 import { isTabSyncRunning } from "./lib/tabSyncLock.js";
@@ -852,6 +852,9 @@ if (!process.env.VERCEL) {
     startCacheWarmScheduler(cacheWarmDeps);
     startScheduledEmailScheduler();
     if (isMongoConfigured()) {
+      void getMongoClient().catch((error) => {
+        console.warn("[mongo] initial connection failed:", error.name);
+      });
       setTimeout(async () => {
         try {
           if (isTabSyncRunning()) {
