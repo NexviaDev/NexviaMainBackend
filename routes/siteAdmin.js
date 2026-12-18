@@ -39,7 +39,7 @@ router.get("/overview", async (req, res) => {
     const [users, orders, licenses, practiceOrders, revocations] = await Promise.all([
       db.collection("users").find({}, { projection: { _id: 0, userId: 1, name: 1, email: 1, company: 1, status: 1, createdAt: 1 } }).sort({ createdAt: -1 }).limit(100).toArray(),
       db.collection("license_orders").find({}, { projection: { _id: 0, orderId: 1, state: 1, tierLabel: 1, kind: 1, qty: 1, amount: 1, createdAt: 1 } }).sort({ createdAt: -1 }).limit(100).toArray(),
-      db.collection("license_seats").find({}, { projection: { _id: 0, seatId: 1, codeBody: 1, machineId: 1, kind: 1, tier: 1, expires: 1, activatedAt: 1, updatedAt: 1 } }).sort({ updatedAt: -1 }).limit(100).toArray(),
+      db.collection("license_seats").find({ deletedAt: null }, { projection: { _id: 0, seatId: 1, codeBody: 1, machineId: 1, kind: 1, tier: 1, expires: 1, activatedAt: 1, updatedAt: 1 } }).sort({ updatedAt: -1 }).limit(100).toArray(),
       db.collection("license_practice_orders").find({}, { projection: { paymentKey: 0 } }).sort({ createdAt: -1 }).limit(100).toArray(),
       db.collection("license_revocations").find({}).sort({ revokedAt: -1 }).limit(100).toArray(),
     ]);
@@ -68,8 +68,12 @@ const ADMIN_PAGE_SIZE = 20;
 const practiceLicenseStages = [
   { $match: { "practiceCodes.0": { $exists: true } } },
   { $unwind: { path: "$practiceCodes", includeArrayIndex: "codeIndex" } },
+  { $set: { override: { $first: { $filter: {
+    input: { $objectToArray: { $ifNull: ["$licenseEdits", {}] } }, as: "edit", cond: { $eq: ["$$edit.k", "$practiceCodes"] },
+  } } } } },
   { $project: {
-    _id: 1, code: "$practiceCodes", kind: "$period", tier: "$plan", buyer: 1, maintenance: 1,
+    _id: 1, code: "$practiceCodes", kind: { $ifNull: ["$override.v.kind", "$period"] },
+    tier: { $ifNull: ["$override.v.tier", "$plan"] }, buyer: { $ifNull: ["$override.v.buyer", "$buyer"] }, maintenance: 1,
     practice: { $literal: true }, orderId: "$_id",
     sortTime: { $convert: { input: { $ifNull: ["$issuedAt", { $ifNull: ["$paidAt", "$createdAt"] }] }, to: "date", onError: null, onNull: null } },
   } },
@@ -100,7 +104,7 @@ router.get("/lists/:section", async (req, res) => {
     const filter = scoped ? { codeBody } : {};
     const entries = req.query.includeTotals === "0" ? [[section, spec]] : Object.entries(adminLists);
     const getTotals = Promise.all(entries.map(async ([key, list]) => {
-      const query = key === section ? filter : {};
+      const query = key === "licenses" ? { deletedAt: null } : key === section ? filter : {};
       const options = Object.keys(query).length ? {} : { hint: "_id_" };
       const count = db.collection(list.collection).countDocuments(query, options);
       if (key !== "licenses") return [key, await count];
@@ -112,6 +116,7 @@ router.get("/lists/:section", async (req, res) => {
       let items;
       if (section === "licenses") {
         items = await db.collection("license_seats").aggregate([
+          { $match: { deletedAt: null } },
           { $project: {
             seatId: 1, codeBody: 1, machineId: 1, kind: 1, tier: 1, expires: 1, activatedAt: 1, updatedAt: 1, buyer: 1,
             productYear: 1, note: 1, issuedAt: 1,
@@ -295,7 +300,7 @@ async function loadLicense(db, rawCode, recordId, options) {
   if (!body) return { status: 400, message: "라이선스 코드를 확인해 주세요." };
   let parsed;
   try { parsed = parseCode(body); } catch { return { status: 400, message: "올바른 NEXGEOM 라이선스 코드가 아닙니다." }; }
-  const selector = { codeBody: body };
+  const selector = { codeBody: body, deletedAt: null };
   if (recordId !== undefined) {
     if (typeof recordId !== "string" || !recordId || recordId.length > 100) {
       return { status: 400, message: "라이선스 발급 건을 확인해 주세요." };
@@ -418,7 +423,7 @@ router.get("/licenses/:code", async (req, res) => {
     const [history, seats] = await Promise.all([
       listAuditForCode(r.parsed.display),
       req.adminDb.collection("license_seats").find(
-        { codeBody: r.body }, { projection: { _id: 0, machineId: 1, activatedAt: 1 } },
+        { codeBody: r.body, deletedAt: null }, { projection: { _id: 0, machineId: 1, activatedAt: 1 } },
       ).toArray(),
     ]);
     const recordId = String(r.row._id);
@@ -468,13 +473,84 @@ router.patch("/licenses/:code", async (req, res) => {
     });
     // 한 코드에 좌석이 여러 개일 수 있다 — 같은 코드의 모든 좌석 자격을 함께 바꾼다.
     const result = await req.adminDb.collection("license_seats").updateMany(
-      { codeBody: r.body },
+      { codeBody: r.body, deletedAt: null },
       { $set: { ...v.fields, updatedAt: now, entitlementEditedAt: now, entitlementEditedBy: req.admin.userId } },
     );
     if (!result.matchedCount) return res.status(409).json({ message: "라이선스 상태가 변경되었습니다. 새로고침해 주세요." });
     return res.json({ ok: true, code: r.parsed.display, entitlement: { ...v.next, tierLabel: TIER_LABEL[v.next.tier] }, changes });
   } catch { return res.status(503).json({ message: "라이선스를 수정하지 못했습니다." }); }
 });
+
+async function changeLicense(req, res) {
+  const reason = typeof req.body?.reason === "string" ? req.body.reason.trim() : "";
+  if (!reason || reason.length > 300) return res.status(400).json({ message: "사유를 1~300자로 입력해 주세요." });
+  const practice = req.route.path === "/practice-licenses/:code";
+  const deleting = req.method === "DELETE";
+  const code = req.params.code;
+  if (practice && !/^TEST-[A-F0-9-]{36}$/.test(code)) return res.status(400).json({ message: "연습 코드를 확인해 주세요." });
+  if (!practice && !req.body.recordId) return res.status(400).json({ message: "발급 건을 선택해 주세요." });
+  const db = req.adminDb;
+  try {
+    const result = await db.client.withSession((session) => session.withTransaction(async () => {
+      const at = utcNowIso();
+      const event = { action: deleting ? "delete" : "edit", by: req.admin.userId, at, reason, practice, license_code: code };
+      let changed;
+      if (practice) {
+        const orders = db.collection("license_practice_orders");
+        const order = await orders.findOne({ practiceCodes: code }, { session });
+        if (!order) return { status: 404, message: "연습 코드를 찾을 수 없습니다." };
+        const key = `licenseEdits.${code}`;
+        let update;
+        if (deleting) {
+          update = { $pull: { practiceCodes: code }, $unset: { [key]: "" } };
+        } else {
+          const { tier, kind } = req.body;
+          const { buyer, error } = readBuyer(req.body.buyer, true);
+          if (error || !["Lite", "Standard", "Pro"].includes(tier) || !["perpetual", "yearly", "monthly"].includes(kind))
+            return { status: 400, message: error || "등급과 종류를 확인해 주세요." };
+          const previous = order.licenseEdits?.[code] || { tier: order.plan, kind: order.period, buyer: order.buyer };
+          const next = { tier, kind, buyer: { ...previous.buyer, ...buyer } };
+          event.changes = Object.entries({ tier: "등급", kind: "종류", ...BUYER_FIELDS }).flatMap(([field, label]) => {
+            const from = previous[field] ?? previous.buyer?.[field] ?? "";
+            const to = next[field] ?? next.buyer[field] ?? "";
+            return from === to ? [] : [{ field, label, from, to }];
+          });
+          if (!event.changes.length) return { status: 400, message: "바뀐 항목이 없습니다." };
+          update = { $set: { [key]: next } };
+        }
+        changed = await orders.updateOne({ _id: order._id, practiceCodes: code }, update, { session });
+      } else {
+        const license = await loadLicense(db, code, req.body.recordId, { session });
+        if (license.status) return license;
+        const { row, parsed } = license;
+        if (certificateInProgress(row)) return { status: 409, message: "인증서 발송이 진행 중입니다." };
+        event.recordId = String(row._id);
+        event.license_code = parsed.display;
+        event.machine_id = row.machineId;
+        // Keep the deleted slot so legacy activation cannot recreate the last seat.
+        changed = await db.collection("license_seats").updateOne(
+          { _id: row._id, deletedAt: null },
+          { $set: { deletedAt: at, deletedBy: event.by, deleteReason: reason, updatedAt: at, machineId: null, activatedAt: null } },
+          { session },
+        );
+        if (row.machineId) await db.collection("license_revocations").updateOne(
+          { codeBody: row.codeBody, machineId: row.machineId },
+          { $set: { revokedAt: at, reason: "admin_delete" } }, { upsert: true, session },
+        );
+      }
+      if (!changed.matchedCount) throw new Error("License changed");
+      await db.collection("license_audit").insertOne(event, { session });
+      return { ok: true };
+    }));
+    if (result.status) return res.status(result.status).json({ message: result.message });
+    return res.json(result);
+  } catch {
+    return res.status(503).json({ message: "라이선스 변경을 저장하지 못했습니다." });
+  }
+}
+router.delete("/licenses/:code", changeLicense);
+router.patch("/practice-licenses/:code", changeLicense);
+router.delete("/practice-licenses/:code", changeLicense);
 
 /** 서비스팩 등록 — 같은 연도·SP 는 하나만. 공개하면 그 연도 NEXGEOM 이 다음 실행 때 알림을 띄운다. */
 router.post("/releases", async (req, res) => {

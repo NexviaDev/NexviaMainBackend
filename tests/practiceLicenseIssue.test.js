@@ -8,7 +8,7 @@ test("only a paid order can be issued and repeated issuance keeps the same codes
     async findOne(query) { return rows.get(query._id); },
     async findOneAndUpdate(query, update) {
       const row = rows.get(query._id);
-      if (!row || row.state !== query.state || row.practiceCodes?.length) return null;
+      if (!row || row.state !== query.state || row.issuedAt || row.practiceCodes?.length) return null;
       Object.assign(row, update.$set);
       return row;
     },
@@ -22,4 +22,7 @@ test("only a paid order can be issued and repeated issuance keeps the same codes
   assert.deepEqual(rows.get("paid").buyer, { name: "Test" });
   assert.equal((await issuePracticeOrder(collection, "paid", "admin")).alreadyIssued, true);
   assert.deepEqual(rows.get("paid").practiceCodes, codes);
+  rows.get("paid").practiceCodes = [];
+  assert.equal((await issuePracticeOrder(collection, "paid", "admin")).status, 409);
+  assert.deepEqual(rows.get("paid").practiceCodes, []);
 });
